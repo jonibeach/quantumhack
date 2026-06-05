@@ -78,6 +78,7 @@ __all__ = [
     "dqi_satisfaction_stats",
     "build_bch_instance",
     "build_dqi_circuit_algebraic",
+    "_append_hamming_decode_ancilla",
     "estimate_bm_resources",
     "build_gf2m_mul_add_circuit",
     "build_syndrome_circuit",
@@ -414,7 +415,8 @@ def _brute_force_max(B, v):
 # Reversible DQI circuit with an ALGEBRAIC (Berlekamp-Massey) decoder.
 # ===========================================================================
 def build_dqi_circuit_algebraic(code: BCHCode, B, v=None, ell=2,
-                                with_measurements=False):
+                                with_measurements=False,
+                                use_ancilla=False, mcx_mode="v-chain"):
     """DQI max-XORSAT circuit whose decoder is an ALGEBRAIC bounded-distance decoder.
 
     Layout mirrors ``dqi_gje.build_dqi_circuit_gje`` so resource numbers are
@@ -441,6 +443,18 @@ def build_dqi_circuit_algebraic(code: BCHCode, B, v=None, ell=2,
     For t >= 2 we build the same linear stages and a *resource-estimated* locator
     stage (see ``estimate_bm_resources``); the full in-place BM datapath over
     GF(2^m) is the genuine next step and is documented there, not stubbed silently.
+
+    Ancilla-assisted decode (t==1 only)
+    -----------------------------------
+    The default ``use_ancilla=False`` keeps the original ANCILLA-FREE decode (each
+    position is a ``noancilla`` multi-controlled-X), preserved for honest before/
+    after comparison. With ``use_ancilla=True`` the t==1 decode routes every MCX
+    through a shared ancilla register using the chosen ``mcx_mode`` (``"v-chain"``,
+    ``"recursion"``, or ``"v-chain-dirty"``), which decomposes to far fewer
+    two-qubit gates and much shallower depth on NISQ hardware. NISQ devices are
+    depth/2q-limited not qubit-limited, so spending ``n_vars - 2`` extra device
+    qubits on clean ancillas (restored to |0>) is the right trade. See
+    ``_append_hamming_decode_ancilla``.
     """
     from . import _vendor  # noqa: F401  (puts DQI-Circuit on sys.path)
     from qiskit import QuantumCircuit, QuantumRegister
@@ -462,7 +476,18 @@ def build_dqi_circuit_algebraic(code: BCHCode, B, v=None, ell=2,
 
     y = QuantumRegister(m, name="y")
     syn = QuantumRegister(n, name="x")
-    qc = QuantumCircuit(y, syn)
+    # Ancilla register for ancilla-assisted MCX (t==1 decode). v-chain needs
+    # n_vars - 2 clean ancillas; recursion needs 1. Allocate max(n-2, 0) clean
+    # ancillas (returned to |0>), only when requested. Skipped for n<=2 (an MCX
+    # with <=2 controls is already a CX/CCX and needs no ancilla).
+    use_anc = bool(use_ancilla) and code.t == 1 and n >= 3
+    if use_anc:
+        n_anc = max(n - 2, 1)
+        anc = QuantumRegister(n_anc, name="anc")
+        qc = QuantumCircuit(y, syn, anc)
+    else:
+        anc = None
+        qc = QuantumCircuit(y, syn)
 
     # 1) weighted unary + Dicke (weight<=ell) on y.
     qc.append(UnaryAmplitudeEncoding(m, w_pad[:m] / (np.linalg.norm(w_pad[:m]) or 1)),
@@ -483,7 +508,13 @@ def build_dqi_circuit_algebraic(code: BCHCode, B, v=None, ell=2,
 
     # 4) ALGEBRAIC decode (uncompute y).
     if code.t == 1:
-        _append_hamming_decode(qc, code, y_offset=0, x_offset=m, n_vars=n)
+        if use_anc:
+            anc_idx = [m + n + i for i in range(anc.size)]
+            _append_hamming_decode_ancilla(
+                qc, code, y_offset=0, x_offset=m, n_vars=n,
+                anc_idx=anc_idx, mcx_mode=mcx_mode)
+        else:
+            _append_hamming_decode(qc, code, y_offset=0, x_offset=m, n_vars=n)
     else:
         # t >= 2: EXACT reversible minimum-weight decode by pattern enumeration.
         # BUILT (real, verified unitary): for every correctable error pattern e
@@ -533,6 +564,54 @@ def _append_hamming_decode(qc, code: BCHCode, y_offset, x_offset, n_vars):
             qc.cx(ctrl[0], y_offset + p)
         else:
             qc.mcx(ctrl, y_offset + p)
+        for q in zero_ctrls:
+            qc.x(q)
+
+
+def _append_hamming_decode_ancilla(qc, code: BCHCode, y_offset, x_offset, n_vars,
+                                   anc_idx, mcx_mode="v-chain"):
+    """ANCILLA-ASSISTED single-error (t=1) decode — same unitary, fewer 2q gates.
+
+    Identical logic to ``_append_hamming_decode`` (for each codeword position p,
+    flip y[p] iff the solution register equals that position's syndrome column),
+    but each multi-controlled-X is routed through a shared CLEAN ancilla register
+    using Qiskit's ancilla-assisted MCX decomposition (``mcx_mode``):
+
+      * ``"v-chain"``       : n_vars-2 clean ancillas, ~linear Toffoli count,
+                              much shallower than the recursive noancilla blowup.
+      * ``"recursion"``     : 1 ancilla (for >4 controls), recursive halving.
+      * ``"v-chain-dirty"`` : same ancillas but no |0> precondition (longer).
+
+    The ancillas are CLEAN (assumed |0>) and every v-chain MCX restores them to
+    |0> before returning, so they are reusable across all positions and leave the
+    rest of the state untouched. Correctness (ancilla restoration + identical
+    decode unitary) is verified by end-to-end simulation in
+    ``scripts/ancilla_t1_optimization.py``. The decode unitary is byte-for-byte the
+    same as the ancilla-free path; only the MCX synthesis differs.
+    """
+    B = code.H.T                      # (m, n_checks): row p is syndrome column of pos p
+    m = code.n
+    # v-chain wants n_vars-2 ancillas; recursion wants 1. Pass the slice it needs.
+    if mcx_mode in ("v-chain", "v-chain-dirty"):
+        n_need = max(n_vars - 2, 0)
+    else:  # recursion (1 ancilla if >4 controls, else 0)
+        n_need = 1 if n_vars > 4 else 0
+    anc_use = anc_idx[:n_need] if n_need > 0 else None
+
+    for p in range(m):
+        col = B[p][:n_vars]
+        ctrl = [x_offset + i for i in range(n_vars)]
+        zero_ctrls = [x_offset + i for i in range(n_vars) if col[i] == 0]
+        for q in zero_ctrls:
+            qc.x(q)
+        if len(ctrl) == 0:
+            qc.x(y_offset + p)
+        elif len(ctrl) == 1:
+            qc.cx(ctrl[0], y_offset + p)
+        elif len(ctrl) == 2:
+            qc.ccx(ctrl[0], ctrl[1], y_offset + p)
+        else:
+            qc.mcx(ctrl, y_offset + p, ancilla_qubits=anc_use, mode=mcx_mode)
         for q in zero_ctrls:
             qc.x(q)
 
