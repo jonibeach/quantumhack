@@ -1,0 +1,34 @@
+[project]
+name = "quantumhack"
+version = "0.1.0"
+description = "DQI portfolio optimization — glue layer over vendored DQI libraries"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+# Core: everything needed to build DQI circuits and reduce gates with UCC.
+# UCC pulls in cirq, which caps pandas/numpy — so floors are kept loose here.
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "sympy>=1.12",
+    "matplotlib>=3.8",
+    "qiskit>=1.2",
+    "qiskit-aer>=0.15",
+    "jax>=0.4",
+    "jaxlib>=0.4",
+    "ucc>=0.4",
+    # qbraid (ucc's backend) probes pytket.extensions; this creates that namespace.
+    "pytket-qiskit>=0.50",
+]
+
+[project.optional-dependencies]
+# QPU execution (IGM hardware). Resolved separately in case it clashes with ucc's cirq pins.
+qpu = ["iqm-client[qiskit]>=34.0.3"]
+# Notebooks / data / extra frameworks — not needed for the core circuit+compile path.
+viz = ["jupyterlab>=4.0", "pandas>=2.0", "pennylane>=0.38", "qiskit-finance>=0.4"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["dqi_portfolio"]

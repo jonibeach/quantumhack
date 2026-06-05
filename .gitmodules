@@ -1,0 +1,12 @@
+[submodule "external/bcg-dqi"]
+	path = external/bcg-dqi
+	url = https://github.com/bcg-x-official/dqi.git
+[submodule "external/dqi-kit"]
+	path = external/dqi-kit
+	url = https://github.com/lfd/qsw-2026-dqi-kit.git
+[submodule "external/DQI-Circuit"]
+	path = external/DQI-Circuit
+	url = https://github.com/BankNatchapol/DQI-Circuit.git
+[submodule "external/ucc"]
+	path = external/ucc
+	url = https://github.com/unitaryfoundation/ucc.git
