@@ -7,11 +7,25 @@ for portfolio-flavoured max-XORSAT instances.
 
 from .dqi import build_dqi_circuit, get_optimal_w
 from .dqi_gje import build_dqi_circuit_gje
+from .dqi_algebraic import (
+    BCHCode,
+    berlekamp_massey_decode,
+    build_bch_instance,
+    dqi_satisfaction_stats,
+    build_dqi_circuit_algebraic,
+    estimate_bm_resources,
+)
 from .compiling import compile_with_ucc, gate_stats, compare
 
 __all__ = [
     "build_dqi_circuit",
     "build_dqi_circuit_gje",
+    "build_dqi_circuit_algebraic",
+    "BCHCode",
+    "berlekamp_massey_decode",
+    "build_bch_instance",
+    "dqi_satisfaction_stats",
+    "estimate_bm_resources",
     "get_optimal_w",
     "compile_with_ucc",
     "gate_stats",
