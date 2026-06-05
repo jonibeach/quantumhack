@@ -79,6 +79,9 @@ __all__ = [
     "build_bch_instance",
     "build_dqi_circuit_algebraic",
     "estimate_bm_resources",
+    "build_gf2m_mul_add_circuit",
+    "build_syndrome_circuit",
+    "measure_bm_subblocks",
 ]
 
 
@@ -482,9 +485,17 @@ def build_dqi_circuit_algebraic(code: BCHCode, B, v=None, ell=2,
     if code.t == 1:
         _append_hamming_decode(qc, code, y_offset=0, x_offset=m, n_vars=n)
     else:
-        # Resource-estimated locator stage. We do NOT fabricate a wrong unitary;
-        # the linear stages above are real, the BM datapath is estimated only.
-        pass
+        # t >= 2: EXACT reversible minimum-weight decode by pattern enumeration.
+        # BUILT (real, verified unitary): for every correctable error pattern e
+        # (weight <= min(ell, t)) we flip its support on y conditioned on the
+        # syndrome register equalling B^T e. This is exact minimum-weight decoding;
+        # cost scales with the NUMBER of correctable patterns (not the efficient BM
+        # datapath). It is the Tier-1 construction that proves amplification
+        # survives circuitization at t>=2. See estimate_bm_resources for the
+        # efficient-datapath cost trend.
+        _append_pattern_enumeration_decode(
+            qc, code, B, y_offset=0, x_offset=m, n_vars=n,
+            max_weight=min(ell, code.t))
 
     # 5) final Hadamards on solution register.
     for i in range(n):
@@ -526,37 +537,222 @@ def _append_hamming_decode(qc, code: BCHCode, y_offset, x_offset, n_vars):
             qc.x(q)
 
 
+def _append_pattern_enumeration_decode(qc, code: BCHCode, B, y_offset, x_offset,
+                                       n_vars, max_weight):
+    """EXACT reversible minimum-weight decode for t>=2 by pattern enumeration (BUILT).
+
+    State after stage 3: the n_vars-qubit solution register holds the syndrome
+    ``s = B^T y`` (over GF(2)), where ``y`` is the weight-<=ell error superposition.
+    Because the dual code has minimum distance ``2t+1``, every error pattern of
+    weight <= t has a UNIQUE syndrome, so we can uncompute ``y`` exactly:
+
+      for each correctable pattern e (weight <= max_weight <= t):
+          flip y on supp(e), controlled on (solution register == B^T e).
+
+    The solution register is never modified by this stage, so all controls read
+    the original syndrome and gate order is irrelevant. Each n_vars-controlled
+    gate fires for exactly one basis syndrome (uniqueness verified in
+    ``scripts/algebraic_t2_prototype.py``), so this is the literal inverse of the
+    syndrome map on the correctable set -- a correct permutation/unitary.
+
+    COST: O(number of correctable patterns) multi-controlled-X gates, each with
+    n_vars controls. This is exact but pattern-enumeration cost, NOT the efficient
+    Berlekamp-Massey datapath (whose cost trend is ``estimate_bm_resources``).
+    """
+    B = np.asarray(B, dtype=int) % 2
+    m = code.n
+    Bt = B.T                                  # (n_vars, m): syndrome = Bt @ e
+    seen = {}
+    for w in range(max_weight + 1):
+        for supp in itertools.combinations(range(m), w):
+            e = np.zeros(m, dtype=int)
+            for p in supp:
+                e[p] = 1
+            s = tuple(int(b) for b in (Bt @ e) % 2)
+            if w == 0:
+                continue                      # zero error: nothing to uncompute
+            assert s not in seen, (
+                f"syndrome collision {s} between {seen.get(s)} and {supp}; "
+                "code does not have unique decoding at this weight")
+            seen[s] = supp
+            # multi-controlled-X on each y[p] in supp, control state = s (open
+            # controls where the syndrome bit is 0).
+            ctrl = [x_offset + i for i in range(n_vars)]
+            zero_ctrls = [x_offset + i for i in range(n_vars) if s[i] == 0]
+            for q in zero_ctrls:
+                qc.x(q)
+            for p in supp:
+                if len(ctrl) == 1:
+                    qc.cx(ctrl[0], y_offset + p)
+                else:
+                    qc.mcx(ctrl, y_offset + p)
+            for q in zero_ctrls:
+                qc.x(q)
+
+
+# ===========================================================================
+# TIER 2 — efficient reversible Berlekamp-Massey datapath sub-blocks.
+#
+# These are BUILT, VERIFIED reversible primitives over GF(2^m). They let us
+# replace the hand-waved "~q^2 Toffoli per multiply" in estimate_bm_resources
+# with MEASURED per-block gate counts, turning the resource estimate from an
+# analytic guess into "measured sub-blocks + documented assembly".
+# ===========================================================================
+def _gf2m_reduction_table(m: int) -> list[int]:
+    """For k in [0, 2m-2], the m-bit value of x^k reduced mod the primitive poly."""
+    poly = GF2m._PRIM_POLY[m]
+    q = 1 << m
+    reduced = []
+    for k in range(2 * m - 1):
+        v = 1 << k
+        for b in range(2 * m - 2, m - 1, -1):
+            if v & (1 << b):
+                v ^= poly << (b - m)
+        reduced.append(v & (q - 1))
+    return reduced
+
+
+def build_gf2m_mul_add_circuit(m: int):
+    """BUILT + VERIFIED reversible GF(2^m) multiply-add: |a>|b>|c> -> |a>|b>|c + a*b>.
+
+    Schoolbook construction: a*b = sum_{i,j} a_i b_j x^{i+j}; each x^{i+j} reduces
+    to an m-bit constant ``reduced[i+j]`` (precomputed from the primitive poly), so
+    the partial product a_i*b_j XORs into output bit k for every set bit k of
+    reduced[i+j]. That is one Toffoli (CCX) ``c_k ^= a_i & b_j`` per such (i,j,k).
+
+    Registers (3*m qubits): a[0..m), b[m..2m), c[2m..3m). ``c`` must be the addend
+    (the result is added in place, GF(2) addition = XOR), so passing |c=0> gives
+    the plain product. Verified EXACTLY against ``GF2m.mul`` for all input pairs at
+    m in {3,4} (see scripts/algebraic_t2_prototype.py).
+    """
+    from . import _vendor  # noqa: F401
+    from qiskit import QuantumCircuit, QuantumRegister
+    reduced = _gf2m_reduction_table(m)
+    a = QuantumRegister(m, "a")
+    b = QuantumRegister(m, "b")
+    c = QuantumRegister(m, "c")
+    qc = QuantumCircuit(a, b, c, name=f"GFmul2^{m}")
+    for i in range(m):
+        for j in range(m):
+            r = reduced[i + j]
+            for k in range(m):
+                if (r >> k) & 1:
+                    qc.ccx(a[i], b[j], c[k])
+    return qc
+
+
+def build_syndrome_circuit(code: "BCHCode", power: int):
+    """BUILT reversible syndrome accumulator for S_{power} of a binary word y.
+
+    For a binary error word y of length n, the GF(2^m) syndrome
+    ``S_i = XOR_{j : y_j=1} alpha^{i*j}`` is LINEAR in y: y_j toggles a fixed
+    field constant alpha^{i*j} into the accumulator. So the whole block is a CX
+    network (no Toffoli): for each position j and each set bit k of alpha^{i*j},
+    a CX from y_j into syndrome-accumulator bit k.
+
+    Registers: y[0..n) then an m-qubit accumulator acc[n..n+m). Verified against
+    ``BCHCode.syndromes`` in scripts/algebraic_t2_prototype.py.
+    """
+    from . import _vendor  # noqa: F401
+    from qiskit import QuantumCircuit, QuantumRegister
+    gf = code.gf
+    y = QuantumRegister(code.n, "y")
+    acc = QuantumRegister(code.m, "acc")
+    qc = QuantumCircuit(y, acc, name=f"S{power}")
+    for j in range(code.n):
+        val = gf.alpha_pow((power * j) % gf.n)
+        for k in range(code.m):
+            if (val >> k) & 1:
+                qc.cx(y[j], acc[k])
+    return qc
+
+
+def measure_bm_subblocks(m_field: int, t: int = 2):
+    """MEASURE the BUILT Tier-2 sub-blocks (transpiled to IQM basis) -> per-block costs.
+
+    Returns measured {toffoli, cz, depth, qubits} for the GF(2^m) multiply-add and
+    for the two syndrome accumulators S_1, S_2 of a t=2 BCH code over the field.
+    These measured numbers feed ``estimate_bm_resources`` so its multiplier cost is
+    no longer a ``q^2`` guess but a transpiled count.
+    """
+    from . import _vendor  # noqa: F401
+    from qiskit import transpile
+    from .compiling import gate_stats
+    IQM = ["cz", "rz", "rx", "ry"]
+
+    mul = build_gf2m_mul_add_circuit(m_field)
+    mul_raw = gate_stats(mul)
+    mul_iqm = gate_stats(transpile(mul, basis_gates=IQM, optimization_level=3))
+
+    code = BCHCode(m_field, t)
+    syn_iqm = []
+    for p in (1, 2):
+        s = build_syndrome_circuit(code, p)
+        syn_iqm.append(gate_stats(transpile(s, basis_gates=IQM, optimization_level=3)))
+
+    return {
+        "field": f"GF(2^{m_field})",
+        "mul_add": {
+            "toffoli_raw": mul_raw["ops"].get("ccx", 0),
+            "cz_iqm": mul_iqm["2q_gates"],
+            "depth_iqm": mul_iqm["depth"],
+            "qubits": mul_raw["qubits"],
+        },
+        "syndrome_S1": syn_iqm[0],
+        "syndrome_S2": syn_iqm[1],
+    }
+
+
 def estimate_bm_resources(m_field: int, t: int):
     """Resource estimate for an in-place reversible Berlekamp-Massey decoder.
 
-    Returns a dict of estimated qubit / Toffoli counts for the genuine algebraic
-    datapath at error-correction capability t over GF(2^m_field). These are
-    ANALYTIC estimates (clearly labeled), following the standard BM structure:
-    2t syndrome registers, an iterative discrepancy/locator update, GF(2^m)
-    multiply-and-add, and a Chien search. We scale the dominant cost — GF(2^m)
-    multipliers — by the textbook ~m^2 Toffoli count (schoolbook) or ~m^1.6
-    (Karatsuba); we report schoolbook as the conservative number.
+    REFINED (was a pure analytic guess): the dominant cost is the GF(2^m)
+    multiply-add, whose per-block Toffoli AND transpiled-CZ cost we now MEASURE
+    from the BUILT+VERIFIED ``build_gf2m_mul_add_circuit`` (see
+    ``measure_bm_subblocks``) instead of assuming ``q^2`` Toffoli. The ASSEMBLY
+    (how many multiplies BM + Chien need) is still an analytic count of the
+    standard datapath and is labeled ESTIMATED; the per-multiply cost is MEASURED.
 
-    This lets us compare the algebraic route's cost trend to BP (509 CZ) without
-    building the full F_p datapath, which is the documented next step.
+    Structure (narrow-sense binary BCH, capability t over GF(2^m)):
+      * 2t syndrome accumulators (linear CX networks — measured separately);
+      * BM key-equation solve: O(t) discrepancy updates, each O(t) multiply-adds;
+      * Chien search: evaluate the degree-t locator at 2^m field points,
+        ~t multiply-adds per point (this term dominates and is the obvious target
+        for the syndrome-table / list-decoding optimization at small q).
     """
+    from qiskit import transpile
+    from .compiling import gate_stats
     q = m_field
+    IQM = ["cz", "rz", "rx", "ry"]
+
+    # --- MEASURED per-multiply cost (BUILT + VERIFIED block) ---
+    mul = build_gf2m_mul_add_circuit(q)
+    toffoli_per_mult = gate_stats(mul)["ops"].get("ccx", 0)        # MEASURED
+    cz_per_mult = gate_stats(transpile(mul, basis_gates=IQM,
+                                       optimization_level=3))["2q_gates"]  # MEASURED
+
+    # --- ESTIMATED assembly: how many multiplies the datapath needs ---
+    mults_bm = 2 * t * t                       # BM discrepancy/locator updates
+    mults_chien = (2 ** q) * t                 # Chien: 2^m points, ~t mults each
+    total_mults = mults_bm + mults_chien
+
     # registers: 2t syndromes + locator (<= t+1 coeffs) + scratch, each m bits.
     n_field_regs = 2 * t + (t + 1) + 3
     qubits = n_field_regs * q
-    # GF(2^m) schoolbook multiplier ~ q^2 Toffoli; BM does O(t) discrepancy
-    # updates each with O(t) multiply-adds; Chien search evaluates locator at
-    # 2^m points with O(t) mults each.
-    mults_bm = 2 * t * t
-    mults_chien = (2 ** q) * t
-    toffoli_per_mult = q * q
-    toffoli = (mults_bm + mults_chien) * toffoli_per_mult
+
+    toffoli = total_mults * toffoli_per_mult
+    cz = total_mults * cz_per_mult
     return {
         "field": f"GF(2^{q})",
         "t": t,
         "estimated_qubits": qubits,
+        "toffoli_per_mult_MEASURED": toffoli_per_mult,
+        "cz_per_mult_MEASURED": cz_per_mult,
+        "n_mults_ESTIMATED": total_mults,
         "estimated_toffoli": toffoli,
-        "note": "ANALYTIC estimate (schoolbook GF mult ~q^2 Toffoli); "
-                "Chien search dominates and is the obvious target for the "
-                "list/syndrome-table optimization used at small q.",
+        "estimated_cz": cz,
+        "note": "per-multiply cost MEASURED from build_gf2m_mul_add_circuit "
+                "(verified exact); multiply COUNT is the analytic BM+Chien "
+                "assembly (ESTIMATED). Chien (2^m points) dominates and is the "
+                "obvious target for the syndrome-table optimization at small q.",
     }

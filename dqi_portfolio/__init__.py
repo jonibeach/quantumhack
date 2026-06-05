@@ -14,6 +14,9 @@ from .dqi_algebraic import (
     dqi_satisfaction_stats,
     build_dqi_circuit_algebraic,
     estimate_bm_resources,
+    build_gf2m_mul_add_circuit,
+    build_syndrome_circuit,
+    measure_bm_subblocks,
 )
 from .compiling import compile_with_ucc, gate_stats, compare
 
@@ -21,6 +24,9 @@ __all__ = [
     "build_dqi_circuit",
     "build_dqi_circuit_gje",
     "build_dqi_circuit_algebraic",
+    "build_gf2m_mul_add_circuit",
+    "build_syndrome_circuit",
+    "measure_bm_subblocks",
     "BCHCode",
     "berlekamp_massey_decode",
     "build_bch_instance",
