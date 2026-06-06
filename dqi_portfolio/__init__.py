@@ -20,6 +20,14 @@ from .dqi_algebraic import (
     measure_bm_subblocks,
 )
 from .compiling import compile_with_ucc, gate_stats, compare
+from .immunization import (
+    BondLadder,
+    build_immunization_instance,
+    immunization_is_bch_instance,
+    decode_portfolio,
+    immunization_residual,
+    rs_immunization_check,
+)
 
 __all__ = [
     "build_dqi_circuit",
@@ -38,4 +46,10 @@ __all__ = [
     "compile_with_ucc",
     "gate_stats",
     "compare",
+    "BondLadder",
+    "build_immunization_instance",
+    "immunization_is_bch_instance",
+    "decode_portfolio",
+    "immunization_residual",
+    "rs_immunization_check",
 ]
