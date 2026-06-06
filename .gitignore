@@ -8,3 +8,9 @@ wheels/
 
 # Virtual environments
 .venv
+
+# bulky externals & local reference material
+external/bcg-dqi/
+external/google-paper/
+dqi.zip
+2510.10967v1.pdf
